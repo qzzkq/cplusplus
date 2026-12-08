@@ -1,0 +1,1667 @@
+===== src/main.cpp =====
+#include "simulation.hpp"
+
+#include <charconv>
+#include <exception>
+#include <iostream>
+#include <random>
+#include <string_view>
+
+namespace {
+template<class Integer>
+bool parse(std::string_view text, Integer& number) {
+    auto result = std::from_chars(text.data(), text.data() + text.size(), number);
+    return result.ec == std::errc{} && result.ptr == text.data() + text.size();
+}
+
+void usage(std::ostream& out) {
+    out << "Usage: warehouse [--demo] [--fast|--stress] [--seed N]\n"
+        << "                 [--seconds N] [--verbose] [--reports]\n"
+        << "  --demo       Run a fixed scenario with one shipping retry and a full departure\n"
+        << "  --fast       Use milliseconds for simulated loader actions\n"
+        << "  --stress     Use milliseconds with 250 loaders and 20 managers\n"
+        << "  --verbose    Print truck notifications and manager inventory reports\n"
+        << "  --reports    Print order and loader performance reports\n";
+}
+}
+
+int main(int argc, char** argv) {
+    try {
+        Options options{};
+        std::optional<unsigned> seed;
+        for (int i = 1; i < argc; ++i) {
+            std::string_view flag(argv[i]);
+            if (flag == "--help") {
+                usage(std::cout);
+                return 0;
+            }
+            if (flag == "--demo") {
+                options.demo = true;
+            } else if (flag == "--fast") {
+                options.fast = true;
+            } else if (flag == "--stress") {
+                options.stress = true;
+            } else if (flag == "--verbose") {
+                options.verbose = true;
+            } else if (flag == "--reports") {
+                options.reports = true;
+            } else if (flag == "--seed" && i + 1 < argc) {
+                unsigned value;
+                if (!parse(argv[++i], value)) {
+                    std::cerr << "Invalid seed\n";
+                    return 2;
+                }
+                seed = value;
+            } else if (flag == "--seconds" && i + 1 < argc) {
+                int value;
+                if (!parse(argv[++i], value) || value <= 0) {
+                    std::cerr << "Expected a positive duration\n";
+                    return 2;
+                }
+                options.seconds = value;
+            } else {
+                usage(std::cerr);
+                return 2;
+            }
+        }
+
+        if (options.demo && (options.stress || options.seconds)) {
+            std::cerr << "Use --demo on its own or with --seed, --fast, --verbose and --reports\n";
+            return 2;
+        }
+        options.seed = seed ? *seed : std::random_device{}();
+        return simulate(options);
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
+
+
+===== src/packing.cpp =====
+#include "warehouse.hpp"
+
+#include <algorithm>
+#include <cassert>
+
+void Warehouse::packingTerminal(Lock& lock, const Loader& loader, Action step) {
+    changed_.wait(lock, [this] { return !packing_.terminalBusy; });
+    packing_.terminalBusy = true;
+    action(lock, loader, step);
+    packing_.terminalBusy = false;
+    changed_.notify_all();
+}
+
+std::optional<std::size_t> Warehouse::tableFor(int city) const {
+    std::optional<std::size_t> sharedTable;
+    for (std::size_t i = 0; i < packing_.tables.size(); ++i) {
+        const auto& table = packing_.tables[i];
+        if (table.active) {
+            continue;
+        }
+        auto occupied = std::ranges::count(table.output, true);
+        if (occupied == 0) {
+            return i;
+        }
+        if (occupied == 1) {
+            sharedTable = i;
+        }
+    }
+
+    // Keep the second position available for pallets that can leave the table.
+    return sharedTable && truckFor(city) ? sharedTable : std::nullopt;
+}
+
+void Warehouse::pack(Lock& lock, Loader& loader, std::stop_token stop,
+                     const std::shared_ptr<Order>& order, std::size_t palletIndex) {
+    auto& pallet = order->pallets[palletIndex];
+    bool newReservation = !pallet.table;
+    if (!pallet.table) {
+        auto freeTable = tableFor(order->city);
+        auto deadline = Clock::now() + 5 * config_.unit;
+        auto found = changed_.wait_until(lock, stop, deadline, [&] {
+            freeTable = tableFor(order->city);
+            return closed_ || freeTable.has_value();
+        });
+        if (!found || stopping(stop)) {
+            pallet.state = LoadState::Waiting;
+            if (--order->active == 0) {
+                order->waitingForTable = packing_.tableVersion;
+            }
+            changed_.notify_all();
+            return;
+        }
+
+        pallet.table = *freeTable;
+        auto& table = packing_.tables[*freeTable];
+        auto position = std::ranges::find(table.output, false);
+        pallet.outputSlot = static_cast<std::size_t>(position - table.output.begin());
+        *position = true;
+    }
+
+    auto& table = packing_.tables[*pallet.table];
+    assert(!table.active && table.sources.empty());
+    table.active = true;
+    if (newReservation) {
+        action(lock, loader, Action::ReserveTable);
+    }
+    while (pallet.packed < pallet.target.quantity && !stopping(stop)) {
+        bringSources(lock, loader, stop, pallet, table);
+        if (table.sources.empty() || stopping(stop)) {
+            break;
+        }
+        for (auto source : table.sources) {
+            auto& place = storage_.places[source];
+            while (place.quantity > 0 && pallet.packed < pallet.target.quantity && !stopping(stop)) {
+                action(lock, loader, Action::PackUnit);
+                --place.quantity;
+                ++pallet.packed;
+            }
+        }
+        if (pallet.packed < pallet.target.quantity) {
+            returnSources(lock, loader, table, true);
+        }
+    }
+
+    if (pallet.packed == pallet.target.quantity && !pallet.ready && !stopping(stop)) {
+        action(lock, loader, Action::Ready);
+        pallet.ready = true;
+    }
+    returnSources(lock, loader, table, false);
+    if (pallet.ready && !stopping(stop)) {
+        ship(lock, loader, stop, order, palletIndex);
+    }
+
+    if (pallet.state == LoadState::Loaded || pallet.state == LoadState::Sent || pallet.packed == 0) {
+        action(lock, loader, Action::ReleaseTable);
+        table.output[pallet.outputSlot] = false;
+        pallet.table.reset();
+        if (pallet.state == LoadState::Assigned) {
+            pallet.state = LoadState::Waiting;
+        }
+    } else {
+        pallet.state = LoadState::Paused;
+    }
+    table.active = false;
+    ++packing_.tableVersion;
+    --order->active;
+    changed_.notify_all();
+}
+
+void Warehouse::bringSources(Lock& lock, const Loader& loader, std::stop_token stop,
+                             OrderPallet& pallet, PackingTable& table) {
+    int stillNeeded = pallet.target.quantity - pallet.packed;
+    for (auto source : table.sources) {
+        stillNeeded -= storage_.places[source].quantity;
+    }
+    const auto product = index(pallet.target.product);
+    while (stillNeeded > 0 && std::ssize(table.sources) < table.sourceCapacity &&
+           storage_.available[product] > 0 && !stopping(stop)) {
+        auto found = std::ranges::find_if(storage_.places, [&](const auto& place) {
+            return place.product == pallet.target.product && place.quantity > 0 &&
+                   !place.away && place.reserved == 0 && place.unconfirmed == 0;
+        });
+        assert(found != storage_.places.end());
+        auto& place = *found;
+        storage_.adjustAvailability(place, -1);
+        // Keep the address reserved while a table owns this pallet.
+        place.away = true;
+        table.sources.push_back(static_cast<std::size_t>(found - storage_.places.begin()));
+        stillNeeded -= place.quantity;
+        counts_.storage[product] -= place.quantity;
+        counts_.transit[product] += place.quantity;
+        action(lock, loader, Action::TakeFromStorage);
+        counts_.transit[product] -= place.quantity;
+        counts_.packing[product] += place.quantity;
+        packingTerminal(lock, loader, Action::ConfirmPackingZone);
+        action(lock, loader, Action::ConfirmTable);
+    }
+}
+
+void Warehouse::returnSources(Lock& lock, const Loader& loader, PackingTable& table, bool emptyOnly) {
+    for (auto source = table.sources.begin(); source != table.sources.end();) {
+        auto& place = storage_.places[*source];
+        if (place.quantity == 0) {
+            packingTerminal(lock, loader, Action::ConfirmEmpty);
+            place.away = false;
+        } else if (!emptyOnly) {
+            const auto product = index(place.product);
+            counts_.packing[product] -= place.quantity;
+            counts_.transit[product] += place.quantity;
+            action(lock, loader, Action::ReturnToStorage);
+            counts_.transit[product] -= place.quantity;
+            counts_.storage[product] += place.quantity;
+            place.away = false;
+            ++place.unconfirmed;
+            packingTerminal(lock, loader, Action::ConfirmReturn);
+            --place.unconfirmed;
+            storage_.adjustAvailability(place, 1);
+        } else {
+            ++source;
+            continue;
+        }
+        source = table.sources.erase(source);
+        ++storage_.spaceVersion;
+        changed_.notify_all();
+    }
+}
+
+std::shared_ptr<Warehouse::ShippingTruck> Warehouse::truckFor(int city) const {
+    std::shared_ptr<ShippingTruck> best;
+    for (const auto& truck : shipping_.trucks) {
+        if (truck && truck->city == city && std::ssize(truck->cargo) < truck->places &&
+            (!best || truck->cargo.size() > best->cargo.size())) {
+            best = truck;
+        }
+    }
+    return best;
+}
+
+void Warehouse::ship(Lock& lock, Loader& loader, std::stop_token stop,
+                     const std::shared_ptr<Order>& order, std::size_t palletIndex) {
+    auto& pallet = order->pallets[palletIndex];
+    auto product = index(pallet.target.product);
+    counts_.packing[product] -= pallet.packed;
+    counts_.transit[product] += pallet.packed;
+    action(lock, loader, Action::CarryToShipping);
+
+    int failedAttempts = 0;
+    while (failedAttempts < 5 && !stopping(stop)) {
+        auto truck = truckFor(order->city);
+        if (!truck) {
+            auto delay = std::uniform_int_distribution<int>(1, 5)(loader.random) * config_.unit;
+            changed_.wait_until(lock, stop, Clock::now() + delay, [&] {
+                return closed_ || truckFor(order->city) != nullptr;
+            });
+            if (!truckFor(order->city) && !stopping(stop)) {
+                ++failedAttempts;
+            }
+            continue;
+        }
+
+        truck->queue.push_back(loader.id);
+        changed_.wait(lock, stop, [&] {
+            return closed_ || truck->departed || (!truck->loading && truck->queue.front() == loader.id);
+        });
+        if (stopping(stop) || truck->departed) {
+            std::erase(truck->queue, loader.id);
+            changed_.notify_all();
+            continue;
+        }
+
+        truck->queue.pop_front();
+        truck->loading = true;
+        action(lock, loader, Action::LoadTruck);
+        counts_.transit[product] -= pallet.packed;
+        counts_.loaded[product] += pallet.packed;
+        truck->cargo.push_back({order, palletIndex});
+        pallet.state = LoadState::Loaded;
+        action(lock, loader, Action::ConfirmLoading);
+        truck->loading = false;
+        if (std::ssize(truck->cargo) == truck->places) {
+            depart(*truck);
+        }
+        changed_.notify_all();
+        return;
+    }
+
+    action(lock, loader, Action::CarryToShipping);
+    counts_.transit[product] -= pallet.packed;
+    counts_.packing[product] += pallet.packed;
+    if (failedAttempts == 5) {
+        ++progress_.shippingRequeues;
+    }
+}
+
+void Warehouse::depart(ShippingTruck& truck) {
+    truck.departed = true;
+    for (const auto& cargo : truck.cargo) {
+        auto& order = *cargo.order;
+        auto& pallet = order.pallets[cargo.pallet];
+        const auto product = index(pallet.target.product);
+        counts_.loaded[product] -= pallet.packed;
+        counts_.sent[product] += pallet.packed;
+        pallet.state = LoadState::Sent;
+        if (!order.completed && std::ranges::all_of(order.pallets, [](const auto& item) {
+                return item.state == LoadState::Sent;
+            })) {
+            order.completed = Clock::now();
+            ++progress_.completedOrders;
+        }
+    }
+
+    shipping_.trucks[truck.slot].reset();
+    ++progress_.departed;
+    publish({EventKind::ShippingDeparture, truck.id, truck.slot, truck.city, truck.places, {}});
+}
+
+
+===== src/receiving.cpp =====
+#include "warehouse.hpp"
+
+#include <algorithm>
+#include <cassert>
+
+void Warehouse::StorageZone::adjustAvailability(const StoragePlace& place, int direction) {
+    if (!place.away && place.reserved == 0 && place.unconfirmed == 0) {
+        available[index(place.product)] += direction * place.quantity;
+    }
+}
+
+std::vector<Warehouse::Placement> Warehouse::StorageZone::reserve(Goods goods) {
+    std::vector<Placement> reservation;
+    int remaining = goods.quantity;
+    for (bool fillExisting : {true, false}) {
+        for (std::size_t i = 0; i < places.size() && remaining > 0; ++i) {
+            const auto& place = places[i];
+            const bool occupied = place.quantity + place.reserved > 0;
+            if (place.away || occupied != fillExisting || (occupied && place.product != goods.product)) {
+                continue;
+            }
+
+            const int free = capacity(goods.product) - place.quantity - place.reserved;
+            if (free > 0) {
+                const int amount = std::min(free, remaining);
+                reservation.push_back({i, amount});
+                remaining -= amount;
+            }
+        }
+    }
+
+    if (remaining > 0) {
+        return {};
+    }
+    for (const auto& entry : reservation) {
+        auto& place = places[entry.place];
+        adjustAvailability(place, -1);
+        place.product = goods.product;
+        place.reserved += entry.quantity;
+    }
+    return reservation;
+}
+
+void Warehouse::unload(Lock& lock, const Loader& loader, std::stop_token stop,
+                       InboundTruck& truck, std::size_t palletIndex) {
+    auto& pallet = truck.pallets[palletIndex];
+    action(lock, loader, Action::TakeFromTruck);
+    --truck.inside;
+    changed_.notify_all();
+
+    changed_.wait(lock, stop, [&] { return closed_ || !receiving_.terminals[truck.slot]; });
+    if (stopping(stop)) {
+        returnInbound(lock, loader, stop, truck, pallet);
+        return;
+    }
+    receiving_.terminals[truck.slot] = true;
+    action(lock, loader, Action::Scan);
+    if (!pallet.scanned) {
+        pallet.scanned = true;
+        counts_.accepted[index(pallet.goods.product)] += pallet.goods.quantity;
+        counts_.receiving[index(pallet.goods.product)] += pallet.goods.quantity;
+    }
+    receiving_.terminals[truck.slot] = false;
+    changed_.notify_all();
+
+    const auto deadline = Clock::now() + 5 * config_.unit;
+    // Budget the simulated move duration before waiting for a placement. A
+    // 5-unit move can start with an immediate reservation, regardless of timer jitter.
+    const auto latestStart = deadline - loader.time(Action::Store);
+    auto observed = storage_.spaceVersion;
+    auto placement = stopping(stop) ? std::vector<Placement>{} : storage_.reserve(pallet.goods);
+
+    while (placement.empty() && !stopping(stop) && Clock::now() < latestStart) {
+        changed_.wait_until(lock, stop, latestStart, [&] {
+            return closed_ || storage_.spaceVersion != observed;
+        });
+        if (stopping(stop) || Clock::now() > latestStart) {
+            break;
+        }
+        observed = storage_.spaceVersion;
+        placement = storage_.reserve(pallet.goods);
+    }
+
+    if (placement.empty()) {
+        if (!stopping(stop)) {
+            changed_.wait_until(lock, stop, deadline, [this] { return closed_; });
+            pallet.waitingForSpace = observed;
+            ++progress_.receivingTimeouts;
+        }
+        returnInbound(lock, loader, stop, truck, pallet);
+        return;
+    }
+    receivePlaced(lock, loader, truck, pallet, placement);
+}
+
+void Warehouse::returnInbound(Lock& lock, const Loader& loader, std::stop_token stop,
+                              InboundTruck& truck, InboundPallet& pallet) {
+    changed_.wait(lock, stop, [&] { return closed_ || truck.inside < 3; });
+    if (!stopping(stop)) {
+        ++truck.inside;
+        action(lock, loader, Action::TakeFromTruck);
+        --truck.inside;
+    }
+    pallet.busy = false;
+    --truck.active;
+    if (truck.active == 0) {
+        // Keep one task for the truck. Move it behind other ready work on the last return.
+        auto job = std::ranges::find_if(jobs_, [&truck](const Job& item) {
+            auto inbound = std::get_if<std::shared_ptr<InboundTruck>>(&item);
+            return inbound && inbound->get() == &truck;
+        });
+        assert(job != jobs_.end());
+        jobs_.splice(jobs_.end(), jobs_, job);
+    }
+    changed_.notify_all();
+}
+
+void Warehouse::receivePlaced(Lock& lock, const Loader& loader, InboundTruck& truck,
+                               InboundPallet& pallet, const std::vector<Placement>& placement) {
+    action(lock, loader, Action::Store);
+    const auto product = index(pallet.goods.product);
+    counts_.receiving[product] -= pallet.goods.quantity;
+    counts_.storage[product] += pallet.goods.quantity;
+    for (const auto& entry : placement) {
+        auto& place = storage_.places[entry.place];
+        place.reserved -= entry.quantity;
+        place.quantity += entry.quantity;
+        ++place.unconfirmed;
+        assert(place.quantity + place.reserved <= capacity(place.product));
+    }
+
+    // Placement is already physical. Complete its terminal transaction even on shutdown.
+    changed_.wait(lock, [this] { return storage_.freeTerminals > 0; });
+    --storage_.freeTerminals;
+    action(lock, loader, Action::ConfirmStorage);
+    for (const auto& entry : placement) {
+        auto& place = storage_.places[entry.place];
+        --place.unconfirmed;
+        storage_.adjustAvailability(place, 1);
+    }
+    ++storage_.freeTerminals;
+    pallet.busy = false;
+    pallet.stored = true;
+    --truck.active;
+    if (--truck.remaining == 0) {
+        receiving_.trucks[truck.slot].reset();
+        ++progress_.unloaded;
+        ++loaderStats_[loader.id].unloaded;
+    }
+    changed_.notify_all();
+}
+
+
+===== src/simulation.cpp =====
+#include "simulation.hpp"
+
+#include "warehouse.hpp"
+
+#include <algorithm>
+#include <iostream>
+#include <syncstream>
+#include <thread>
+
+namespace {
+using namespace std::chrono_literals;
+constexpr std::array names{"light", "medium", "heavy"};
+
+int randomInt(std::mt19937& random, int low, int high) {
+    return std::uniform_int_distribution<int>(low, high)(random);
+}
+
+Config makeConfig(const Options& options) {
+    if (options.demo) {
+        return {3, 1, 4, 4, std::vector<int>(10, 1), 2, {2, 1}, 3, 1ms, options.verbose};
+    }
+
+    std::mt19937 random(options.seed);
+    Config config{
+        options.stress ? 250 : randomInt(random, 2, 250),
+        options.stress ? 20 : randomInt(random, 1, 20),
+        randomInt(random, 4, 40),
+        randomInt(random, 4, 40),
+        std::vector<int>(randomInt(random, 10, 500)),
+        randomInt(random, 1, 10),
+        std::vector<int>(randomInt(random, 2, 20)),
+        randomInt(random, 3, 5),
+        options.fast || options.stress ? 1ms : 1s,
+        options.verbose,
+    };
+    for (auto& shelves : config.shelvesPerRack) {
+        shelves = randomInt(random, 1, 6);
+    }
+    for (auto& places : config.sourceSlotsPerTable) {
+        places = randomInt(random, 1, 3);
+    }
+    return config;
+}
+
+void printInventory(std::ostream& out, const Inventory& report, bool addresses) {
+    for (auto product : report.requested) {
+        auto i = index(product);
+        out << names[i] << " accepted=" << report.accepted[i] << " storage=" << report.storage[i]
+            << " packing=" << report.packing[i] << " sent=" << report.sent[i]
+            << " receiving=" << report.receiving[i] << " transit=" << report.transit[i]
+            << " loaded=" << report.loaded[i] << '\n';
+        if (addresses) {
+            for (const auto& [address, goods] : report.pallets) {
+                if (goods.product == product) {
+                    out << "  " << address.rack << '/' << address.shelf << '/' << address.place
+                        << " quantity=" << goods.quantity << '\n';
+                }
+            }
+        }
+    }
+}
+
+void printOrderReport(std::ostream& out, const OrderReport& report, Duration unit) {
+    out << "orders waiting=" << report.waiting << " packing=" << report.packing
+        << " active=" << report.activelyPacking << " partially_sent=" << report.partiallySent
+        << " sent=" << report.sent << '\n';
+    out << "elapsed [" << (100 * unit).count() << ',' << (500 * unit).count() << ','
+        << (1000 * unit).count() << "] ms:";
+    for (int count : report.durationBuckets) {
+        out << ' ' << count;
+    }
+    out << '\n';
+}
+
+void printRestRatio(std::ostream& out, const std::vector<LoaderStats>& loaders) {
+    const auto resting = std::ranges::count_if(loaders, [](const auto& loader) {
+        return loader.resting;
+    });
+    out << "resting=" << resting << '/' << loaders.size() << '\n';
+}
+
+void runManager(Warehouse& warehouse, const Config& config, int id, unsigned seed,
+                bool reports, std::stop_token stop) {
+    std::mt19937 random(seed);
+    auto nextReport = Clock::now() + (config.unit == 1ms ? 300ms : 5s);
+    std::future<Inventory> inventory;
+    std::mutex timerMutex;
+    std::condition_variable_any timer;
+    while (!stop.stop_requested()) {
+        if (inventory.valid() && inventory.wait_for(0ms) == std::future_status::ready) {
+            try {
+                auto report = inventory.get();
+                if (config.verbose) {
+                    std::osyncstream out(std::cout);
+                    out << "manager=" << id + 1 << " inventory\n";
+                    printInventory(out, report, true);
+                }
+            } catch (const std::runtime_error&) {
+                return;
+            }
+        }
+        switch (randomInt(random, 0, 3)) {
+        case 0: {
+            std::vector<Goods> manifest;
+            const auto count = randomInt(random, 10, 100);
+            for (int i = 0; i < count; ++i) {
+                const auto product = products[randomInt(random, 0, 2)];
+                manifest.push_back({product, randomInt(random, 1, capacity(product))});
+            }
+            warehouse.receive(std::move(manifest));
+            break;
+        }
+        case 1:
+            warehouse.newShippingTruck(randomInt(random, 0, config.cities - 1), randomInt(random, 10, 100));
+            break;
+        case 2: {
+            const int city = randomInt(random, 0, config.cities - 1);
+            Quantities quantities{randomInt(random, 0, 180), randomInt(random, 0, 60), randomInt(random, 1, 40)};
+            const int limit = std::min(config.loaders, static_cast<int>(config.sourceSlotsPerTable.size()));
+            warehouse.order(city, quantities, randomInt(random, 1, limit));
+            break;
+        }
+        case 3:
+            if (!inventory.valid()) {
+                std::vector<Product> requested;
+                for (auto product : products) {
+                    if (randomInt(random, 0, 1)) {
+                        requested.push_back(product);
+                    }
+                }
+                if (requested.empty()) {
+                    requested.push_back(products[randomInt(random, 0, 2)]);
+                }
+                inventory = warehouse.requestInventory(std::move(requested));
+            }
+            break;
+        }
+
+        if (reports && id == 0 && Clock::now() >= nextReport) {
+            std::osyncstream out(std::cout);
+            printOrderReport(out, warehouse.orderReport(), config.unit);
+            printRestRatio(out, warehouse.loaderStats());
+            nextReport = Clock::now() + (config.unit == 1ms ? 300ms : 5s);
+        }
+        auto delay = config.unit == 1ms ? Duration(randomInt(random, 10, 30))
+                                        : Duration(std::chrono::seconds(randomInt(random, 1, 3)));
+        std::unique_lock lock(timerMutex);
+        timer.wait_for(lock, stop, delay, [] { return false; });
+    }
+}
+
+bool runDemo(Warehouse& warehouse, std::stop_token stop) {
+    std::vector<Goods> manifest(9, {Product::Heavy, 4});
+    manifest.push_back({Product::Heavy, 3});
+    auto deadline = Clock::now() + 10s;
+    if (!warehouse.receive(std::move(manifest)) ||
+        !warehouse.waitForProgress([](const auto& p) { return p.unloaded == 1; }, deadline, stop)) {
+        return false;
+    }
+
+    auto inventory = warehouse.requestInventory({Product::Heavy});
+    if (inventory.wait_until(deadline) != std::future_status::ready) {
+        return false;
+    }
+    auto report = inventory.get();
+    if (!report.balanced() || report.storage[index(Product::Heavy)] != 39) {
+        return false;
+    }
+    {
+        std::osyncstream out(std::cout);
+        out << "Inventory after receiving\n";
+        printInventory(out, report, true);
+    }
+    return warehouse.order(0, {0, 0, 39}, 1) &&
+           warehouse.waitForProgress([](const auto& p) { return p.shippingRequeues == 1; }, deadline, stop) &&
+           warehouse.newShippingTruck(0, 10) &&
+           warehouse.waitForProgress([](const auto& p) { return p.completedOrders == 1; }, deadline, stop);
+}
+}
+
+int simulate(const Options& options) {
+    auto config = makeConfig(options);
+    Warehouse warehouse(config);
+    std::cout << "seed=" << options.seed << " loaders=" << config.loaders << " managers=" << config.managers
+              << " time_unit_ms=" << config.unit.count() << " racks=" << config.shelvesPerRack.size()
+              << " receiving_slots=" << config.receivingSlots << " shipping_slots=" << config.shippingSlots
+              << " tables=" << config.sourceSlotsPerTable.size() << " terminals=" << config.storageTerminals
+              << " cities=" << config.cities << '\n';
+
+    std::mt19937 seeds(options.seed);
+    std::vector<std::jthread> loaders;
+    std::vector<std::jthread> managers;
+    std::promise<bool> demo;
+    auto demoResult = demo.get_future();
+    auto shutdown = [&] {
+        warehouse.close();
+        for (auto& manager : managers) {
+            manager.request_stop();
+        }
+        for (auto& loader : loaders) {
+            loader.request_stop();
+        }
+        managers.clear();
+        loaders.clear();
+    };
+
+    bool success = true;
+    try {
+        for (int i = 0; i < config.loaders; ++i) {
+            loaders.emplace_back([&, i, seed = static_cast<unsigned>(seeds())](std::stop_token stop) {
+                Loader loader(i, seed, config.unit);
+                warehouse.run(loader, stop);
+            });
+        }
+        if (options.demo) {
+            managers.emplace_back([&](std::stop_token stop) {
+                try {
+                    demo.set_value(runDemo(warehouse, stop));
+                } catch (...) {
+                    demo.set_exception(std::current_exception());
+                }
+            });
+            success = demoResult.get();
+        } else {
+            for (int i = 0; i < config.managers; ++i) {
+                managers.emplace_back([&, i, seed = static_cast<unsigned>(seeds())](std::stop_token stop) {
+                    runManager(warehouse, config, i, seed, options.reports, stop);
+                });
+            }
+            auto runtime = options.seconds ? Duration(std::chrono::seconds(*options.seconds))
+                                           : config.unit == 1ms ? 2500ms : 20s;
+            std::this_thread::sleep_for(runtime);
+        }
+    } catch (...) {
+        shutdown();
+        throw;
+    }
+    shutdown();
+
+    auto report = warehouse.inventory();
+    auto progress = warehouse.progress();
+    std::cout << "Final inventory\n";
+    printInventory(std::cout, report, options.verbose);
+    std::cout << "unloaded=" << progress.unloaded << " departed=" << progress.departed
+              << " orders_completed=" << progress.completedOrders
+              << " shipping_requeues=" << progress.shippingRequeues
+              << " receiving_timeouts=" << progress.receivingTimeouts
+              << " inventories=" << progress.inventories
+              << " receiving_notifications=" << progress.arrivalsReceived
+              << " shipping_notifications=" << progress.shippingEventsReceived
+              << " balance=" << (report.balanced() ? "ok" : "broken") << '\n';
+
+    if (options.reports) {
+        printOrderReport(std::cout, warehouse.orderReport(), config.unit);
+        const auto stats = warehouse.loaderStats();
+        for (std::size_t i = 0; i < stats.size(); ++i) {
+            const auto& loader = stats[i];
+            std::cout << "loader=" << i + 1 << " unloading_tasks=" << loader.unloaded
+                      << " packing_tasks=" << loader.orders << " inventory_tasks=" << loader.inventories
+                      << " rest_ms=" << loader.rest.count() << '\n';
+        }
+    }
+    return success && report.balanced() ? 0 : 1;
+}
+
+
+===== src/simulation.hpp =====
+#pragma once
+
+#include <optional>
+
+struct Options {
+    unsigned seed;
+    bool demo{};
+    bool fast{};
+    bool stress{};
+    bool verbose{};
+    bool reports{};
+    std::optional<int> seconds;
+};
+
+int simulate(const Options& options);
+
+
+===== src/warehouse.cpp =====
+#include "warehouse.hpp"
+
+#include <algorithm>
+#include <cassert>
+#include <iostream>
+#include <stdexcept>
+#include <syncstream>
+#include <thread>
+
+namespace {
+auto cancelled() {
+    return std::make_exception_ptr(std::runtime_error("warehouse closed"));
+}
+}
+
+Loader::Loader(int id, unsigned seed, Duration unit) : id(id), random(seed) {
+    std::uniform_int_distribution<int> value(1, 5);
+    for (auto& time : times) {
+        time = value(random) * unit;
+    }
+}
+
+bool Inventory::balanced() const {
+    Quantities byAddress{};
+    for (const auto& [address, goods] : pallets) {
+        byAddress[index(goods.product)] += goods.quantity;
+    }
+    for (Product product : requested) {
+        auto i = index(product);
+        if (storage[i] != byAddress[i] ||
+            accepted[i] != receiving[i] + storage[i] + packing[i] + transit[i] + loaded[i] + sent[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Warehouse::Warehouse(Config config)
+    : config_(std::move(config)),
+      receiving_{std::vector<std::shared_ptr<InboundTruck>>(config_.receivingSlots),
+                 std::vector<bool>(config_.receivingSlots)},
+      storage_{{}, config_.storageTerminals},
+      shipping_{std::vector<std::shared_ptr<ShippingTruck>>(config_.shippingSlots)},
+      events_(config_.loaders), packingOrder_(config_.loaders), loaderStats_(config_.loaders) {
+    for (std::size_t rack = 0; rack < config_.shelvesPerRack.size(); ++rack) {
+        for (int shelf = 1; shelf <= config_.shelvesPerRack[rack]; ++shelf) {
+            for (int place = 1; place <= 10; ++place) {
+                storage_.places.push_back({{static_cast<int>(rack) + 1, shelf, place}});
+            }
+        }
+    }
+    for (int slots : config_.sourceSlotsPerTable) {
+        packing_.tables.emplace_back(slots);
+    }
+}
+
+bool Warehouse::receive(std::vector<Goods> manifest) {
+    std::lock_guard lock(mutex_);
+    auto free = std::ranges::find(receiving_.trucks, nullptr);
+    if (closed_ || free == receiving_.trucks.end()) {
+        return false;
+    }
+
+    auto slot = static_cast<std::size_t>(free - receiving_.trucks.begin());
+    auto truck = std::make_shared<InboundTruck>();
+    truck->id = nextTruck_++;
+    truck->slot = slot;
+    truck->remaining = static_cast<int>(manifest.size());
+    for (const auto& goods : manifest) {
+        truck->pallets.push_back({goods, false, false, false, {}});
+    }
+    *free = truck;
+    jobs_.emplace_back(truck);
+    publish({EventKind::ReceivingArrival, truck->id, slot, 0,
+             static_cast<int>(manifest.size()), std::move(manifest)});
+    changed_.notify_all();
+    return true;
+}
+
+bool Warehouse::newShippingTruck(int city, int places) {
+    std::lock_guard lock(mutex_);
+    auto free = std::ranges::find(shipping_.trucks, nullptr);
+    if (closed_ || free == shipping_.trucks.end()) {
+        return false;
+    }
+
+    auto slot = static_cast<std::size_t>(free - shipping_.trucks.begin());
+    auto truck = std::make_shared<ShippingTruck>(nextTruck_++, slot, city, places);
+    *free = truck;
+    ++packing_.tableVersion;
+    publish({EventKind::ShippingArrival, truck->id, slot, city, places, {}});
+    changed_.notify_all();
+    return true;
+}
+
+bool Warehouse::order(int city, Quantities quantities, int maxLoaders) {
+    std::lock_guard lock(mutex_);
+    if (closed_) {
+        return false;
+    }
+
+    auto order = std::make_shared<Order>();
+    order->id = nextOrder_++;
+    order->city = city;
+    order->maxLoaders = maxLoaders;
+    for (Product product : products) {
+        int remaining = quantities[index(product)];
+        while (remaining > 0) {
+            const int size = std::min(capacity(product), remaining);
+            order->pallets.push_back({{product, size}, LoadState::Waiting, 0, false, {}});
+            remaining -= size;
+        }
+    }
+    orders_.push_back(order);
+    jobs_.emplace_back(std::move(order));
+    changed_.notify_all();
+    return true;
+}
+
+std::future<Inventory> Warehouse::requestInventory(std::vector<Product> requested) {
+    auto request = std::make_shared<InventoryRequest>();
+    request->requested = std::move(requested);
+    auto result = request->result.get_future();
+    std::lock_guard lock(mutex_);
+    if (closed_) {
+        request->result.set_exception(cancelled());
+    } else {
+        jobs_.emplace_back(std::move(request));
+        changed_.notify_all();
+    }
+    return result;
+}
+
+void Warehouse::close() {
+    std::lock_guard lock(mutex_);
+    closed_ = true;
+    for (auto job = jobs_.begin(); job != jobs_.end();) {
+        if (auto request = std::get_if<std::shared_ptr<InventoryRequest>>(&*job)) {
+            (*request)->result.set_exception(cancelled());
+            job = jobs_.erase(job);
+        } else {
+            ++job;
+        }
+    }
+    changed_.notify_all();
+}
+
+bool Warehouse::stopping(std::stop_token stop) const {
+    return closed_ || stop.stop_requested();
+}
+
+void Warehouse::publish(Event event) {
+    auto message = std::make_shared<const Event>(std::move(event));
+    for (std::size_t loader = 0; loader < events_.size(); ++loader) {
+        if (message->kind == EventKind::ReceivingArrival || packingOrder_[loader]) {
+            events_[loader].push_back(message);
+        }
+    }
+}
+
+void Warehouse::deliverEvents(Lock& lock, const Loader& loader) {
+    if (events_[loader.id].empty()) {
+        return;
+    }
+    std::deque<std::shared_ptr<const Event>> pending;
+    pending.swap(events_[loader.id]);
+    for (const auto& event : pending) {
+        if (event->kind == EventKind::ReceivingArrival) {
+            ++progress_.arrivalsReceived;
+        } else {
+            ++progress_.shippingEventsReceived;
+        }
+    }
+
+    if (config_.verbose) {
+        lock.unlock();
+        for (const auto& event : pending) {
+            std::osyncstream out(std::cout);
+            out << "loader=" << loader.id + 1 << " truck=" << event->truck
+                << " slot=" << event->slot + 1;
+            if (event->kind == EventKind::ReceivingArrival) {
+                out << " inbound pallets=" << event->places;
+                for (const auto& goods : event->manifest) {
+                    out << ' ' << index(goods.product) << '/' << goods.quantity;
+                }
+            } else if (event->kind == EventKind::ShippingArrival) {
+                out << " outbound arrival city=" << event->city + 1 << " places=" << event->places;
+            } else {
+                out << " outbound departure";
+            }
+            out << '\n';
+        }
+        lock.lock();
+    }
+}
+
+void Warehouse::action(Lock& lock, const Loader& loader, Action step) {
+    deliverEvents(lock, loader);
+    lock.unlock();
+    std::this_thread::sleep_for(loader.time(step));
+    lock.lock();
+}
+
+std::optional<Warehouse::Assignment> Warehouse::claim(const Loader& loader) {
+    for (auto it = jobs_.begin(); it != jobs_.end(); ++it) {
+        if (auto inbound = std::get_if<std::shared_ptr<InboundTruck>>(&*it)) {
+            auto& truck = **inbound;
+            if (truck.inside >= 3) {
+                continue;
+            }
+            auto pallet = std::ranges::find_if(truck.pallets, [this](const auto& item) {
+                return !item.busy && !item.stored &&
+                       item.waitingForSpace != storage_.spaceVersion;
+            });
+            if (pallet != truck.pallets.end()) {
+                pallet->busy = true;
+                ++truck.inside;
+                ++truck.active;
+                Assignment assignment{*it, static_cast<std::size_t>(pallet - truck.pallets.begin())};
+                jobs_.splice(jobs_.end(), jobs_, it);
+                return assignment;
+            }
+        } else if (auto packing = std::get_if<std::shared_ptr<Order>>(&*it)) {
+            auto& order = **packing;
+            if (order.active >= order.maxLoaders) {
+                continue;
+            }
+            auto ready = std::ranges::find_if(order.pallets, [&](const auto& item) {
+                return item.state == LoadState::Paused && !packing_.tables[*item.table].active &&
+                    (item.packed == item.target.quantity ? bool(truckFor(order.city))
+                                                       : storage_.available[index(item.target.product)] > 0);
+            });
+            if (ready == order.pallets.end() && order.waitingForTable != packing_.tableVersion) {
+                ready = std::ranges::find_if(order.pallets, [&](const auto& item) {
+                    return item.state == LoadState::Waiting &&
+                           storage_.available[index(item.target.product)] > 0;
+                });
+            }
+            if (ready != order.pallets.end()) {
+                ready->state = LoadState::Assigned;
+                ++order.active;
+                packingOrder_[loader.id] = order.id;
+                Assignment assignment{*it, static_cast<std::size_t>(ready - order.pallets.begin())};
+                jobs_.splice(jobs_.end(), jobs_, it);
+                return assignment;
+            }
+        } else {
+            Assignment assignment{*it};
+            jobs_.erase(it);
+            return assignment;
+        }
+    }
+    return std::nullopt;
+}
+
+void Warehouse::run(Loader& loader, std::stop_token stop) {
+    Lock lock(mutex_);
+    while (!stopping(stop)) {
+        deliverEvents(lock, loader);
+        if (stopping(stop)) {
+            break;
+        }
+        auto work = claim(loader);
+        if (!work) {
+            auto start = Clock::now();
+            loaderStats_[loader.id].resting = true;
+            // The assignment does not give a maximum duration for a whole order.
+            auto rest = *std::ranges::max_element(loader.times);
+            changed_.wait_until(lock, stop, start + rest, [this] { return closed_; });
+            loaderStats_[loader.id].rest += std::chrono::duration_cast<Duration>(Clock::now() - start);
+            loaderStats_[loader.id].resting = false;
+            continue;
+        }
+
+        if (auto inbound = std::get_if<std::shared_ptr<InboundTruck>>(&work->job)) {
+            unload(lock, loader, stop, **inbound, work->pallet);
+            if ((*inbound)->remaining == 0) {
+                jobs_.remove(work->job);
+            }
+        } else if (auto order = std::get_if<std::shared_ptr<Order>>(&work->job)) {
+            pack(lock, loader, stop, *order, work->pallet);
+            packingOrder_[loader.id].reset();
+            if ((*order)->active == 0 && std::ranges::all_of((*order)->pallets, [](const auto& pallet) {
+                    return pallet.state == LoadState::Loaded || pallet.state == LoadState::Sent;
+                })) {
+                ++loaderStats_[loader.id].orders;
+                jobs_.remove(work->job);
+            }
+        } else {
+            runInventory(lock, loader, stop, std::get<std::shared_ptr<InventoryRequest>>(work->job));
+        }
+    }
+    deliverEvents(lock, loader);
+}
+
+void Warehouse::runInventory(Lock& lock, const Loader& loader, std::stop_token stop,
+                             const std::shared_ptr<InventoryRequest>& request) {
+    changed_.wait(lock, stop, [this] { return closed_ || storage_.freeTerminals > 0; });
+    if (stopping(stop)) {
+        request->result.set_exception(cancelled());
+        return;
+    }
+    --storage_.freeTerminals;
+    action(lock, loader, Action::Inventory);
+    auto report = snapshot(request->requested);
+    assert(report.balanced());
+    ++storage_.freeTerminals;
+    ++progress_.inventories;
+    ++loaderStats_[loader.id].inventories;
+    changed_.notify_all();
+    lock.unlock();
+    request->result.set_value(std::move(report));
+    lock.lock();
+}
+
+Inventory Warehouse::snapshot(std::vector<Product> requested) const {
+    Inventory result = counts_;
+    result.requested = std::move(requested);
+    for (const auto& place : storage_.places) {
+        if (!place.away && place.quantity != 0 &&
+            std::ranges::find(result.requested, place.product) != result.requested.end()) {
+            result.pallets.push_back({place.address, {place.product, place.quantity}});
+        }
+    }
+    return result;
+}
+
+Inventory Warehouse::inventory() const {
+    std::lock_guard lock(mutex_);
+    return snapshot({products.begin(), products.end()});
+}
+
+Progress Warehouse::progress() const {
+    std::lock_guard lock(mutex_);
+    return progress_;
+}
+
+bool Warehouse::waitForProgress(bool (*predicate)(const Progress&), Clock::time_point deadline,
+                               std::stop_token stop) {
+    Lock lock(mutex_);
+    changed_.wait_until(lock, stop, deadline, [this, predicate] {
+        return closed_ || predicate(progress_);
+    });
+    return predicate(progress_);
+}
+
+OrderReport Warehouse::orderReport() const {
+    std::lock_guard lock(mutex_);
+    OrderReport report;
+    for (const auto& order : orders_) {
+        if (order->completed) {
+            ++report.sent;
+            auto elapsed = *order->completed - order->created;
+            auto bucket = elapsed < 100 * config_.unit ? 0
+                        : elapsed < 500 * config_.unit ? 1
+                        : elapsed < 1000 * config_.unit ? 2 : 3;
+            ++report.durationBuckets[bucket];
+            continue;
+        }
+        if (std::ranges::any_of(order->pallets, [](const auto& pallet) {
+                return pallet.state == LoadState::Sent;
+            })) {
+            ++report.partiallySent;
+        } else if (order->active > 0) {
+            ++report.activelyPacking;
+        } else if (std::ranges::any_of(order->pallets, [](const auto& pallet) {
+                       return pallet.state != LoadState::Waiting || pallet.packed != 0;
+                   })) {
+            ++report.packing;
+        } else {
+            ++report.waiting;
+        }
+    }
+    return report;
+}
+
+std::vector<LoaderStats> Warehouse::loaderStats() const {
+    std::lock_guard lock(mutex_);
+    return loaderStats_;
+}
+
+
+===== src/warehouse.hpp =====
+#pragma once
+
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <deque>
+#include <future>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <random>
+#include <stop_token>
+#include <string>
+#include <variant>
+#include <vector>
+
+using Clock = std::chrono::steady_clock;
+using Duration = std::chrono::milliseconds;
+
+enum class Product { Light, Medium, Heavy };
+using Quantities = std::array<int, 3>;
+constexpr std::array products{Product::Light, Product::Medium, Product::Heavy};
+
+constexpr std::size_t index(Product product) { return static_cast<std::size_t>(product); }
+constexpr int capacity(Product product) { return Quantities{100, 30, 4}[index(product)]; }
+
+struct Goods {
+    Product product;
+    int quantity;
+};
+
+struct Address {
+    int rack;
+    int shelf;
+    int place;
+};
+
+struct Config {
+    int loaders;
+    int managers;
+    int receivingSlots;
+    int shippingSlots;
+    std::vector<int> shelvesPerRack;
+    int storageTerminals;
+    std::vector<int> sourceSlotsPerTable;
+    int cities;
+    Duration unit;
+    bool verbose;
+};
+
+enum class Action {
+    TakeFromTruck, Scan, Store, ConfirmStorage, Inventory, ReserveTable, TakeFromStorage,
+    ConfirmPackingZone, ConfirmTable, PackUnit, Ready, ConfirmEmpty, ReturnToStorage,
+    ConfirmReturn, ReleaseTable, CarryToShipping, LoadTruck, ConfirmLoading, Count
+};
+
+struct Loader {
+    int id;
+    std::mt19937 random;
+    std::array<Duration, static_cast<std::size_t>(Action::Count)> times;
+    Loader(int id, unsigned seed, Duration unit);
+    Duration time(Action action) const { return times[static_cast<std::size_t>(action)]; }
+};
+
+struct Inventory {
+    Quantities accepted{};
+    Quantities receiving{};
+    Quantities storage{};
+    Quantities packing{};
+    Quantities transit{};
+    Quantities loaded{};
+    Quantities sent{};
+    std::vector<std::pair<Address, Goods>> pallets;
+    std::vector<Product> requested;
+    bool balanced() const;
+};
+
+struct Progress {
+    int unloaded{};
+    int departed{};
+    int completedOrders{};
+    int shippingRequeues{};
+    int receivingTimeouts{};
+    int inventories{};
+    int arrivalsReceived{};
+    int shippingEventsReceived{};
+};
+
+struct LoaderStats {
+    int unloaded{};
+    int orders{};
+    int inventories{};
+    bool resting{};
+    Duration rest{};
+};
+
+struct OrderReport {
+    int waiting{};
+    int packing{};
+    int activelyPacking{};
+    int partiallySent{};
+    int sent{};
+    std::array<int, 4> durationBuckets{};
+};
+
+class Warehouse {
+public:
+    explicit Warehouse(Config config);
+
+    bool receive(std::vector<Goods> manifest);
+    bool newShippingTruck(int city, int places);
+    bool order(int city, Quantities quantities, int maxLoaders);
+    std::future<Inventory> requestInventory(std::vector<Product> requested);
+
+    void run(Loader& loader, std::stop_token stop);
+    void close();
+
+    Inventory inventory() const;
+    Progress progress() const;
+    OrderReport orderReport() const;
+    std::vector<LoaderStats> loaderStats() const;
+    bool waitForProgress(bool (*predicate)(const Progress&), Clock::time_point deadline,
+                         std::stop_token stop);
+
+private:
+    using Lock = std::unique_lock<std::mutex>;
+
+    struct InboundPallet {
+        Goods goods;
+        bool scanned{};
+        bool busy{};
+        bool stored{};
+        std::optional<unsigned> waitingForSpace;
+    };
+    struct InboundTruck {
+        int id;
+        std::size_t slot;
+        std::vector<InboundPallet> pallets;
+        int inside{};
+        int active{};
+        int remaining;
+    };
+    struct ReceivingDock {
+        std::vector<std::shared_ptr<InboundTruck>> trucks;
+        std::vector<bool> terminals;
+    };
+
+    struct StoragePlace {
+        Address address;
+        Product product{};
+        int quantity{};
+        int reserved{};
+        int unconfirmed{};
+        bool away{};
+    };
+    struct Placement {
+        std::size_t place;
+        int quantity;
+    };
+    struct StorageZone {
+        std::vector<StoragePlace> places;
+        int freeTerminals;
+        unsigned spaceVersion{};
+        Quantities available{};
+        void adjustAvailability(const StoragePlace& place, int direction);
+        std::vector<Placement> reserve(Goods goods);
+    };
+
+    enum class LoadState { Waiting, Assigned, Paused, Loaded, Sent };
+    struct OrderPallet {
+        Goods target;
+        LoadState state{LoadState::Waiting};
+        int packed{};
+        bool ready{};
+        std::optional<std::size_t> table;
+        std::size_t outputSlot{};
+    };
+    struct Order {
+        int id;
+        int city;
+        int maxLoaders;
+        int active{};
+        std::vector<OrderPallet> pallets;
+        Clock::time_point created{Clock::now()};
+        std::optional<Clock::time_point> completed;
+        std::optional<unsigned> waitingForTable;
+    };
+    struct PackingTable {
+        explicit PackingTable(int sourceCapacity) : sourceCapacity(sourceCapacity) {}
+        int sourceCapacity;
+        bool active{};
+        std::vector<std::size_t> sources;
+        std::array<bool, 2> output{};
+    };
+    struct PackingZone {
+        std::vector<PackingTable> tables;
+        unsigned tableVersion{};
+        bool terminalBusy{};
+    };
+
+    struct Cargo {
+        std::shared_ptr<Order> order;
+        std::size_t pallet;
+    };
+    struct ShippingTruck {
+        ShippingTruck(int id, std::size_t slot, int city, int places)
+            : id(id), slot(slot), city(city), places(places) {}
+        int id;
+        std::size_t slot;
+        int city;
+        int places;
+        bool loading{};
+        bool departed{};
+        std::deque<int> queue;
+        std::vector<Cargo> cargo;
+    };
+    struct ShippingZone {
+        std::vector<std::shared_ptr<ShippingTruck>> trucks;
+    };
+
+    struct InventoryRequest {
+        std::vector<Product> requested;
+        std::promise<Inventory> result;
+    };
+    using Job = std::variant<std::shared_ptr<InboundTruck>, std::shared_ptr<Order>,
+                             std::shared_ptr<InventoryRequest>>;
+    struct Assignment {
+        Job job;
+        std::size_t pallet{};
+    };
+
+    enum class EventKind { ReceivingArrival, ShippingArrival, ShippingDeparture };
+    struct Event {
+        EventKind kind;
+        int truck;
+        std::size_t slot;
+        int city{};
+        int places{};
+        std::vector<Goods> manifest;
+    };
+
+    bool stopping(std::stop_token stop) const;
+    void action(Lock& lock, const Loader& loader, Action action);
+    void deliverEvents(Lock& lock, const Loader& loader);
+    void publish(Event event);
+    std::optional<Assignment> claim(const Loader& loader);
+    void runInventory(Lock& lock, const Loader& loader, std::stop_token stop,
+                      const std::shared_ptr<InventoryRequest>& request);
+    Inventory snapshot(std::vector<Product> requested) const;
+
+    void unload(Lock& lock, const Loader& loader, std::stop_token stop,
+                InboundTruck& truck, std::size_t pallet);
+    void returnInbound(Lock& lock, const Loader& loader, std::stop_token stop,
+                       InboundTruck& truck, InboundPallet& pallet);
+    void receivePlaced(Lock& lock, const Loader& loader, InboundTruck& truck,
+                       InboundPallet& pallet, const std::vector<Placement>& placement);
+
+    void pack(Lock& lock, Loader& loader, std::stop_token stop,
+              const std::shared_ptr<Order>& order, std::size_t pallet);
+    std::optional<std::size_t> tableFor(int city) const;
+    void bringSources(Lock& lock, const Loader& loader, std::stop_token stop,
+                      OrderPallet& pallet, PackingTable& table);
+    void returnSources(Lock& lock, const Loader& loader, PackingTable& table, bool emptyOnly);
+    void packingTerminal(Lock& lock, const Loader& loader, Action step);
+    void ship(Lock& lock, Loader& loader, std::stop_token stop,
+              const std::shared_ptr<Order>& order, std::size_t pallet);
+    std::shared_ptr<ShippingTruck> truckFor(int city) const;
+    void depart(ShippingTruck& truck);
+
+    const Config config_;
+    mutable std::mutex mutex_;
+    std::condition_variable_any changed_;
+    bool closed_{};
+    int nextTruck_{1};
+    int nextOrder_{1};
+    ReceivingDock receiving_;
+    StorageZone storage_;
+    PackingZone packing_;
+    ShippingZone shipping_;
+    std::list<Job> jobs_;
+    std::vector<std::shared_ptr<Order>> orders_;
+    std::vector<std::deque<std::shared_ptr<const Event>>> events_;
+    std::vector<std::optional<int>> packingOrder_;
+    std::vector<LoaderStats> loaderStats_;
+    Inventory counts_;
+    Progress progress_;
+};
+
+
+===== tests/demo.cmake =====
+if(NOT DEFINED PROGRAM)
+    message(FATAL_ERROR "Pass the warehouse executable as PROGRAM")
+endif()
+execute_process(
+    COMMAND "${PROGRAM}" --demo --seed 6
+    RESULT_VARIABLE status
+    OUTPUT_VARIABLE output
+    ERROR_VARIABLE errors
+    TIMEOUT 20
+)
+if(NOT status STREQUAL "0")
+    message(FATAL_ERROR "Demo exited with ${status}\n${output}\n${errors}")
+endif()
+foreach(expected IN ITEMS
+    "heavy accepted=39 storage=0 packing=0 sent=39"
+    "orders_completed=1"
+    "departed=1"
+    "shipping_requeues=1"
+    "balance=ok"
+)
+    string(FIND "${output}" "${expected}" at)
+    if(at EQUAL -1)
+        message(FATAL_ERROR "Missing '${expected}'\n${output}")
+    endif()
+endforeach()
+
+
+===== tests/warehouse_tests.cpp =====
+#include "warehouse.hpp"
+
+#include <chrono>
+#include <iostream>
+#include <stdexcept>
+#include <string_view>
+#include <thread>
+
+using namespace std::chrono_literals;
+
+namespace {
+void require(bool condition, const char* message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+struct Scenario {
+    Warehouse warehouse;
+    std::vector<std::jthread> workers;
+
+    explicit Scenario(int loaders, int tables = 6)
+        : warehouse({loaders, 1, 4, 4, std::vector<int>(10, 1), 2, std::vector<int>(tables, 2),
+                     3, 1ms, false}) {
+        for (int id = 0; id < loaders; ++id) {
+            workers.emplace_back([this, id](std::stop_token stop) {
+                Loader loader(id, static_cast<unsigned>(17 + id), 1ms);
+                warehouse.run(loader, stop);
+            });
+        }
+    }
+
+    ~Scenario() {
+        warehouse.close();
+    }
+
+    bool wait(bool (*predicate)(const Progress&)) {
+        return warehouse.waitForProgress(predicate, Clock::now() + 6s, {});
+    }
+};
+
+void fullStorage() {
+    Scenario scenario(6);
+    auto& warehouse = scenario.warehouse;
+    require(warehouse.receive(std::vector<Goods>(100, {Product::Heavy, 4})), "first arrival");
+    require(scenario.wait([](const auto& progress) { return progress.unloaded == 1; }),
+            "all 100 storage places fill up");
+    require(warehouse.receive(std::vector<Goods>(10, {Product::Heavy, 4})), "second arrival");
+    require(scenario.wait([](const auto& progress) { return progress.receivingTimeouts == 10; }),
+            "each scanned pallet reaches the transfer timeout");
+    auto inventory = warehouse.requestInventory({Product::Heavy});
+    require(inventory.wait_for(2s) == std::future_status::ready, "inventory completes during a blocked unloading");
+    auto report = inventory.get();
+    const auto heavy = index(Product::Heavy);
+    require(report.accepted[heavy] == 440 && report.storage[heavy] == 400 && report.receiving[heavy] == 40 &&
+                report.pallets.size() == 100 && report.balanced(), "report includes the ten rolled-back pallets");
+
+    require(warehouse.newShippingTruck(0, 10), "outbound arrival");
+    require(warehouse.order(0, {0, 0, 40}, 4), "order frees room for blocked pallets");
+    require(scenario.wait([](const auto& progress) {
+        return progress.unloaded == 2 && progress.completedOrders == 1;
+    }), "all blocked pallets eventually unload");
+    report = warehouse.inventory();
+    require(report.accepted[heavy] == 440 && report.storage[heavy] == 400 && report.sent[heavy] == 40 &&
+                report.balanced(), "retry does not double-count scanned units or overbook storage");
+    require(warehouse.progress().inventories == 1, "inventory completed once");
+}
+
+void shippingSlotReuse() {
+    Scenario scenario(10);
+    auto& warehouse = scenario.warehouse;
+    require(warehouse.receive(std::vector<Goods>(11, {Product::Heavy, 4})), "arrival with eleven pallets");
+    require(scenario.wait([](const auto& progress) { return progress.unloaded == 1; }), "inbound completed");
+    require(warehouse.newShippingTruck(0, 10), "first outbound truck arrives");
+    require(warehouse.order(0, {0, 0, 44}, 6), "one order split across eleven pallets");
+    require(scenario.wait([](const auto& progress) { return progress.departed == 1; }),
+            "first ten pallets depart");
+    auto report = warehouse.inventory();
+    const auto heavy = index(Product::Heavy);
+    require(report.sent[heavy] == 40 && warehouse.progress().completedOrders == 0 && report.balanced(),
+            "a vehicle departure is not the final completion when one pallet is still waiting");
+
+    require(warehouse.newShippingTruck(0, 10), "another truck occupies the vacated slot");
+    auto deadline = Clock::now() + 6s;
+    while (report.loaded[heavy] != 4 && Clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+        report = warehouse.inventory();
+    }
+    require(report.loaded[heavy] == 4 && report.sent[heavy] == 40 && report.balanced(),
+            "the last pallet follows the new truck ID and stays loaded until its departure");
+    require(warehouse.progress().departed == 1, "a partly filled truck stays in the dock");
+}
+
+void shutdown() {
+    Warehouse warehouse({2, 1, 4, 4, std::vector<int>(10, 1), 2, {2, 1}, 3, 1ms, false});
+    auto report = warehouse.requestInventory({Product::Light});
+    warehouse.close();
+    require(report.wait_for(10ms) == std::future_status::ready, "pending future resolves on shutdown");
+    try {
+        report.get();
+    } catch (const std::runtime_error&) {
+        require(warehouse.inventory().balanced(), "an empty warehouse is balanced");
+        return;
+    }
+    throw std::runtime_error("an unclaimed report should be cancelled");
+}
+
+void blockedTables() {
+    Scenario scenario(4, 2);
+    auto& warehouse = scenario.warehouse;
+    require(warehouse.receive(std::vector<Goods>(12, {Product::Heavy, 4})), "twelve source pallets arrive");
+    require(scenario.wait([](const auto& progress) { return progress.unloaded == 1; }), "inbound completed");
+    for (int i = 0; i < 4; ++i) {
+        require(warehouse.newShippingTruck(0, 10), "every slot has a city A truck");
+    }
+    require(warehouse.order(1, {0, 0, 8}, 2), "city B needs two pallets");
+    require(scenario.wait([](const auto& progress) { return progress.shippingRequeues == 2; }),
+            "both B pallets wait on the tables");
+    require(warehouse.order(0, {0, 0, 40}, 2), "city A shipment can vacate a slot");
+    require(scenario.wait([](const auto& progress) { return progress.departed == 1; }),
+            "both tables can accept a city A pallet beside the parked city B pallets");
+    auto report = warehouse.inventory();
+    require(report.packing[index(Product::Heavy)] == 8 && report.sent[index(Product::Heavy)] == 40 &&
+                report.balanced(), "the parked pallets were preserved");
+    require(warehouse.newShippingTruck(1, 10), "city B can use the freed dock slot");
+}
+}
+
+int main(int argc, char** argv) {
+    try {
+        require(argc == 2, "one scenario name is required");
+        std::string_view scenario = argv[1];
+        if (scenario == "full_storage") {
+            fullStorage();
+        } else if (scenario == "shipping_slot_reuse") {
+            shippingSlotReuse();
+        } else if (scenario == "shutdown") {
+            shutdown();
+        } else if (scenario == "blocked_tables") {
+            blockedTables();
+        } else {
+            throw std::runtime_error("unknown scenario");
+        }
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
+
+
+===== CMakeLists.txt =====
+cmake_minimum_required(VERSION 3.16)
+project(warehouse LANGUAGES CXX)
+
+find_package(Threads REQUIRED)
+add_library(warehouse_model STATIC
+    src/warehouse.cpp
+    src/receiving.cpp
+    src/packing.cpp
+)
+target_include_directories(warehouse_model PUBLIC src)
+target_compile_features(warehouse_model PUBLIC cxx_std_20)
+target_link_libraries(warehouse_model PUBLIC Threads::Threads)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set_target_properties(warehouse_model PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(warehouse src/main.cpp src/simulation.cpp)
+target_link_libraries(warehouse PRIVATE warehouse_model)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_test(NAME warehouse.demo
+        COMMAND "${CMAKE_COMMAND}" "-DPROGRAM=$<TARGET_FILE:warehouse>"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/demo.cmake")
+    add_executable(warehouse_tests tests/warehouse_tests.cpp)
+    target_link_libraries(warehouse_tests PRIVATE warehouse_model)
+    add_test(NAME warehouse.full_storage COMMAND warehouse_tests full_storage)
+    add_test(NAME warehouse.shipping_slot_reuse COMMAND warehouse_tests shipping_slot_reuse)
+    add_test(NAME warehouse.shutdown COMMAND warehouse_tests shutdown)
+    add_test(NAME warehouse.blocked_tables COMMAND warehouse_tests blocked_tables)
+    set_tests_properties(warehouse.demo warehouse.full_storage warehouse.shipping_slot_reuse
+        warehouse.shutdown warehouse.blocked_tables PROPERTIES TIMEOUT 25)
+endif()
+
+
